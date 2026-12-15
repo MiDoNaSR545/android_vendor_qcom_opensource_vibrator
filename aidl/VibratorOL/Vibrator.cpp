@@ -34,6 +34,7 @@
 #include <linux/input.h>
 #include <log/log.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <bits/epoll_event.h>
 #include <sys/ioctl.h>
@@ -892,6 +893,9 @@ void VibratorOL::composePlayThread(VibratorOL *vibrator,
     int ret = 0;
 
     ALOGD("start a new thread for composeEffect");
+    const bool rateLimitBurst = (composite.size() > 8);
+    int64_t lastPlayMs = 0;
+
     for (auto& e : composite) {
         if (e.delayMs) {
             nfd = epoll_wait(vibrator->epollfd, &events, 1, e.delayMs);
@@ -910,6 +914,25 @@ void VibratorOL::composePlayThread(VibratorOL *vibrator,
                 if (status == STOP_COMPOSE)
                     break;
             }
+        }
+
+        /*
+         * Coalesce rapid 0ms-delay LOW_TICK/TICK bursts on I2C input_ff LRAs
+         * so 50-primitive launcher gesture ramps do not flood the I2C queue
+         * faster than 1 play per 25ms.
+         */
+        if (rateLimitBurst && e.delayMs == 0 &&
+            (e.primitive == CompositePrimitive::LOW_TICK ||
+             e.primitive == CompositePrimitive::LIGHT_TICK ||
+             e.primitive == CompositePrimitive::QUICK_RISE ||
+             e.primitive == CompositePrimitive::QUICK_FALL)) {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            int64_t nowMs = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+            if (lastPlayMs != 0 && (nowMs - lastPlayMs) < 25) {
+                continue;
+            }
+            lastPlayMs = nowMs;
         }
 
         vibrator->ff.playPrimitive((static_cast<int>(e.primitive)), e.scale, &playLengthMs);
